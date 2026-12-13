@@ -1,0 +1,72 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Enums\OrderStatus;
+use App\Http\Controllers\Controller;
+use App\Http\Requests\OrderRequest;
+use App\Models\Order;
+use App\Services\OrderService;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
+
+class OrderController extends Controller
+{
+    public function __construct(private OrderService $orderService) {}
+
+    /**
+     * Display a listing of the customer's own orders.
+     */
+    public function index(Request $request): JsonResponse
+    {
+        $filters = $request->validate([
+            'status' => ['nullable', 'string', Rule::enum(OrderStatus::class)],
+            'coffee_shop_id' => ['nullable', 'integer'],
+        ]);
+
+        $orders = $this->orderService->listForCustomer($request->user(), $filters);
+
+        return response()->json($orders);
+    }
+
+    /**
+     * Store a newly created multi-product order for a single coffee shop.
+     */
+    public function store(OrderRequest $request): JsonResponse
+    {
+        $order = $this->orderService->create($request->user(), $request->validated());
+
+        return response()->json($order, 201);
+    }
+
+    /**
+     * Display the specified order if the user is the customer or the coffee shop owner.
+     */
+    public function show(Request $request, Order $order): JsonResponse
+    {
+        $order->load(['coffeeShop', 'items.product', 'user:id,name,email']);
+
+        $userId = $request->user()->id;
+
+        if ($order->user_id !== $userId && $order->coffeeShop->user_id !== $userId) {
+            return response()->json(['error' => 'Unauthorized'], 403);
+        }
+
+        return response()->json($order);
+    }
+
+    /**
+     * Cancel a pending order placed by the customer.
+     */
+    public function cancel(Request $request, Order $order): JsonResponse
+    {
+        if ($order->user_id !== $request->user()->id) {
+            return response()->json(['error' => 'Unauthorized'], 403);
+        }
+
+        $updatedOrder = $this->orderService->cancelByCustomer($order);
+
+        return response()->json($updatedOrder);
+    }
+}
