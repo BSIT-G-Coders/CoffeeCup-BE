@@ -11,6 +11,7 @@ it('requires authentication for customer and coffee shop order endpoints', funct
     $order = createOrder($customer, $shop);
 
     $this->getJson('/api/orders')->assertUnauthorized();
+    $this->postJson('/api/orders/preview', [])->assertUnauthorized();
     $this->postJson('/api/orders', [])->assertUnauthorized();
     $this->getJson("/api/orders/{$order->id}")->assertUnauthorized();
     $this->patchJson("/api/orders/{$order->id}/cancel")->assertUnauthorized();
@@ -412,4 +413,116 @@ it('allows the coffee shop owner to advance or cancel order status and enforces 
             ->assertUnprocessable()
             ->assertJsonValidationErrors('status');
     }
+});
+
+it('previews an order checkout with authoritative totals, prep estimate, and parsed pickup notes without creating a record', function () {
+    $owner = User::factory()->create();
+    $shop = createShop($owner, ['name' => 'Roast House']);
+    $espresso = createProduct($shop, ['name' => 'Espresso', 'price' => 120.50]);
+    $croissant = createProduct($shop, ['name' => 'Butter Croissant', 'price' => 95.25]);
+
+    actingAsUser();
+
+    $this->postJson('/api/orders/preview', [
+        'coffee_shop_id' => $shop->id,
+        'notes' => '[Pickup in 15 mins] Less ice, Oat milk',
+        'items' => [
+            ['product_id' => $espresso->id, 'quantity' => 2],
+            ['product_id' => $croissant->id, 'quantity' => 3],
+        ],
+    ])
+        ->assertOk()
+        ->assertJsonPath('coffee_shop_id', $shop->id)
+        ->assertJsonPath('item_count', 5)
+        ->assertJsonPath('subtotal_amount', '526.75')
+        ->assertJsonPath('pickup_fee', '0.00')
+        ->assertJsonPath('total_amount', '526.75')
+        ->assertJsonPath('estimated_prep_minutes.min', 12)
+        ->assertJsonPath('estimated_prep_minutes.max', 16)
+        ->assertJsonPath('pickup_window', 'Pickup in 15 mins')
+        ->assertJsonPath('barista_notes', 'Less ice, Oat milk')
+        ->assertJsonPath('notes', '[Pickup in 15 mins] Less ice, Oat milk')
+        ->assertJsonCount(2, 'items')
+        ->assertJsonPath('items.0.subtotal', '241.00')
+        ->assertJsonPath('items.1.subtotal', '285.75');
+
+    expect(Order::count())->toBe(0);
+
+    $this->postJson('/api/orders/preview', [
+        'coffee_shop_id' => $shop->id,
+        'notes' => 'Oat milk',
+        'items' => [
+            ['product_id' => $espresso->id, 'quantity' => 1],
+        ],
+    ])
+        ->assertOk()
+        ->assertJsonPath('estimated_prep_minutes.min', 4)
+        ->assertJsonPath('estimated_prep_minutes.max', 8)
+        ->assertJsonPath('pickup_window', null)
+        ->assertJsonPath('barista_notes', 'Oat milk');
+
+    $this->postJson('/api/orders/preview', [
+        'coffee_shop_id' => $shop->id,
+        'notes' => '   ',
+        'items' => [
+            ['product_id' => $espresso->id, 'quantity' => 1],
+        ],
+    ])
+        ->assertOk()
+        ->assertJsonPath('pickup_window', null)
+        ->assertJsonPath('barista_notes', null)
+        ->assertJsonPath('notes', null);
+});
+
+it('validates checkout preview payloads and rejects notes over 1000 characters', function () {
+    $ownerA = User::factory()->create();
+    $ownerB = User::factory()->create();
+    $shopA = createShop($ownerA, ['name' => 'Shop A']);
+    $shopB = createShop($ownerB, ['name' => 'Shop B']);
+    $productA = createProduct($shopA, ['name' => 'Latte A']);
+    $productB = createProduct($shopB, ['name' => 'Latte B']);
+
+    actingAsUser();
+
+    $this->postJson('/api/orders/preview', [
+        'coffee_shop_id' => $shopA->id,
+        'items' => [
+            ['product_id' => $productB->id, 'quantity' => 1],
+        ],
+    ])->assertUnprocessable()
+        ->assertJsonValidationErrors([
+            'items.0.product_id' => 'Each selected product must belong to the chosen coffee shop.',
+        ]);
+
+    $this->postJson('/api/orders/preview', [
+        'coffee_shop_id' => $shopA->id,
+        'items' => [
+            ['product_id' => $productA->id, 'quantity' => 1],
+            ['product_id' => $productA->id, 'quantity' => 2],
+        ],
+    ])->assertUnprocessable()
+        ->assertJsonValidationErrors([
+            'items.0.product_id' => 'Duplicate products are not allowed in the same order.',
+            'items.1.product_id' => 'Duplicate products are not allowed in the same order.',
+        ]);
+
+    $tooLongNotes = str_repeat('a', 1001);
+
+    $this->postJson('/api/orders/preview', [
+        'coffee_shop_id' => $shopA->id,
+        'notes' => $tooLongNotes,
+        'items' => [
+            ['product_id' => $productA->id, 'quantity' => 1],
+        ],
+    ])->assertUnprocessable()
+        ->assertJsonValidationErrors('notes');
+
+    $this->postJson('/api/orders', [
+        'coffee_shop_id' => $shopA->id,
+        'notes' => $tooLongNotes,
+        'items' => [
+            ['product_id' => $productA->id, 'quantity' => 1],
+        ],
+    ])->assertUnprocessable()
+        ->assertJsonValidationErrors('notes');
 });

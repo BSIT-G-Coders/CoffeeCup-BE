@@ -28,6 +28,9 @@ Route::apiResource('coffee-shops', CoffeeshopController::class)->middleware('aut
 Route::apiResource('products', ProductController::class)->middleware('auth:sanctum');
 
 // orders
+Route::post('/orders/preview', [OrderController::class, 'preview'])
+    ->middleware('auth:sanctum')
+    ->name('orders.preview');
 Route::apiResource('orders', OrderController::class)
     ->only(['index', 'store', 'show'])
     ->middleware('auth:sanctum');

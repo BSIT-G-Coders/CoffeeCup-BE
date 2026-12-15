@@ -31,6 +31,16 @@ class OrderController extends Controller
     }
 
     /**
+     * Preview authoritative totals, prep estimate, and parsed notes before checkout.
+     */
+    public function preview(OrderRequest $request): JsonResponse
+    {
+        $quote = $this->orderService->preview($request->validated());
+
+        return response()->json($quote);
+    }
+
+    /**
      * Store a newly created multi-product order for a single coffee shop.
      */
     public function store(OrderRequest $request): JsonResponse
