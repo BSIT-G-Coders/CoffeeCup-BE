@@ -23,11 +23,20 @@ class OrderController extends Controller
         $filters = $request->validate([
             'status' => ['nullable', 'string', Rule::enum(OrderStatus::class)],
             'coffee_shop_id' => ['nullable', 'integer'],
+            'search' => ['nullable', 'string', 'max:100'],
         ]);
 
         $orders = $this->orderService->listForCustomer($request->user(), $filters);
 
         return response()->json($orders);
+    }
+
+    /**
+     * Return aggregate order statistics for the authenticated customer.
+     */
+    public function summary(Request $request): JsonResponse
+    {
+        return response()->json($this->orderService->getCustomerSummary($request->user()));
     }
 
     /**
@@ -78,5 +87,17 @@ class OrderController extends Controller
         $updatedOrder = $this->orderService->cancelByCustomer($order);
 
         return response()->json($updatedOrder);
+    }
+
+    /**
+     * Prepare a reorder payload with current product prices and availability for the customer.
+     */
+    public function reorder(Request $request, Order $order): JsonResponse
+    {
+        if ($order->user_id !== $request->user()->id) {
+            return response()->json(['error' => 'Unauthorized'], 403);
+        }
+
+        return response()->json($this->orderService->prepareReorder($order));
     }
 }

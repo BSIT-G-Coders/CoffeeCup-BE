@@ -14,11 +14,13 @@ use Illuminate\Validation\ValidationException;
 class OrderService
 {
     /**
-     * @param  array{status?: string|null, coffee_shop_id?: int|string|null}  $filters
+     * @param  array{status?: string|null, coffee_shop_id?: int|string|null, search?: string|null}  $filters
      * @return LengthAwarePaginator<int, Order>
      */
     public function listForCustomer(User $customer, array $filters = [], int $perPage = 10): LengthAwarePaginator
     {
+        $normalizedSearch = trim((string) ($filters['search'] ?? ''));
+
         return Order::with(['coffeeShop', 'items.product'])
             ->where('user_id', $customer->id)
             ->when(
@@ -29,8 +31,133 @@ class OrderService
                 isset($filters['coffee_shop_id']),
                 fn ($query) => $query->where('coffee_shop_id', $filters['coffee_shop_id'])
             )
+            ->when(
+                $normalizedSearch !== '',
+                function ($query) use ($normalizedSearch): void {
+                    $term = '%'.mb_strtolower($normalizedSearch).'%';
+
+                    $query->where(function ($subQuery) use ($term): void {
+                        $subQuery->whereRaw('LOWER(order_number) LIKE ?', [$term])
+                            ->orWhereHas(
+                                'coffeeShop',
+                                fn ($shopQuery) => $shopQuery->whereRaw('LOWER(name) LIKE ?', [$term])
+                            )
+                            ->orWhereHas(
+                                'items',
+                                fn ($itemQuery) => $itemQuery->whereRaw('LOWER(product_name) LIKE ?', [$term])
+                            );
+                    });
+                }
+            )
             ->latest('id')
             ->paginate($perPage);
+    }
+
+    /**
+     * @return array{total_count: int, active_count: int, completed_count: int, cancelled_count: int, total_spent: string}
+     */
+    public function getCustomerSummary(User $customer): array
+    {
+        $stats = Order::where('user_id', $customer->id)
+            ->selectRaw('COUNT(*) as total_count')
+            ->selectRaw('COALESCE(SUM(CASE WHEN status IN (?, ?, ?) THEN 1 ELSE 0 END), 0) as active_count', [
+                OrderStatus::Pending->value,
+                OrderStatus::Preparing->value,
+                OrderStatus::Ready->value,
+            ])
+            ->selectRaw('COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0) as completed_count', [
+                OrderStatus::Completed->value,
+            ])
+            ->selectRaw('COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0) as cancelled_count', [
+                OrderStatus::Cancelled->value,
+            ])
+            ->selectRaw('COALESCE(SUM(CASE WHEN status != ? THEN total_amount ELSE 0 END), 0) as total_spent', [
+                OrderStatus::Cancelled->value,
+            ])
+            ->toBase()
+            ->first();
+
+        $totalSpentCents = (int) round((float) ($stats->total_spent ?? 0) * 100);
+
+        return [
+            'total_count' => (int) ($stats->total_count ?? 0),
+            'active_count' => (int) ($stats->active_count ?? 0),
+            'completed_count' => (int) ($stats->completed_count ?? 0),
+            'cancelled_count' => (int) ($stats->cancelled_count ?? 0),
+            'total_spent' => number_format($totalSpentCents / 100, 2, '.', ''),
+        ];
+    }
+
+    /**
+     * @return array{
+     *     coffee_shop_id: int,
+     *     coffee_shop_name: string,
+     *     item_count: int,
+     *     total_amount: string,
+     *     items: array<int, array{product_id: int, name: string, unit_price: string, quantity: int, subtotal: string, image_url: string|null}>,
+     *     unavailable_items: array<int, array{product_name: string, quantity: int}>
+     * }
+     */
+    public function prepareReorder(Order $order): array
+    {
+        $order->load(['coffeeShop', 'items.product']);
+
+        /** @var array<int, array{product: Product, quantity: int}> $grouped */
+        $grouped = [];
+        $unavailableItems = [];
+
+        foreach ($order->items as $item) {
+            $product = $item->product;
+
+            if ($product === null || $product->coffee_shop_id !== $order->coffee_shop_id) {
+                $unavailableItems[] = [
+                    'product_name' => $item->product_name,
+                    'quantity' => $item->quantity,
+                ];
+
+                continue;
+            }
+
+            if (isset($grouped[$product->id])) {
+                $grouped[$product->id]['quantity'] = min(100, $grouped[$product->id]['quantity'] + $item->quantity);
+            } else {
+                $grouped[$product->id] = [
+                    'product' => $product,
+                    'quantity' => min(100, max(1, $item->quantity)),
+                ];
+            }
+        }
+
+        $totalCents = 0;
+        $itemCount = 0;
+        $availableItems = [];
+
+        foreach ($grouped as $entry) {
+            $product = $entry['product'];
+            $quantity = $entry['quantity'];
+            $unitPriceCents = (int) round((float) $product->price * 100);
+            $subtotalCents = $unitPriceCents * $quantity;
+            $totalCents += $subtotalCents;
+            $itemCount += $quantity;
+
+            $availableItems[] = [
+                'product_id' => $product->id,
+                'name' => $product->name,
+                'unit_price' => number_format($unitPriceCents / 100, 2, '.', ''),
+                'quantity' => $quantity,
+                'subtotal' => number_format($subtotalCents / 100, 2, '.', ''),
+                'image_url' => $product->image_url,
+            ];
+        }
+
+        return [
+            'coffee_shop_id' => $order->coffee_shop_id,
+            'coffee_shop_name' => $order->coffeeShop?->name ?? '',
+            'item_count' => $itemCount,
+            'total_amount' => number_format($totalCents / 100, 2, '.', ''),
+            'items' => $availableItems,
+            'unavailable_items' => $unavailableItems,
+        ];
     }
 
     /**

@@ -11,10 +11,12 @@ it('requires authentication for customer and coffee shop order endpoints', funct
     $order = createOrder($customer, $shop);
 
     $this->getJson('/api/orders')->assertUnauthorized();
+    $this->getJson('/api/orders/summary')->assertUnauthorized();
     $this->postJson('/api/orders/preview', [])->assertUnauthorized();
     $this->postJson('/api/orders', [])->assertUnauthorized();
     $this->getJson("/api/orders/{$order->id}")->assertUnauthorized();
     $this->patchJson("/api/orders/{$order->id}/cancel")->assertUnauthorized();
+    $this->postJson("/api/orders/{$order->id}/reorder")->assertUnauthorized();
     $this->getJson("/api/coffee-shops/{$shop->id}/orders")->assertUnauthorized();
     $this->getJson("/api/coffee-shops/{$shop->id}/orders/{$order->id}")->assertUnauthorized();
     $this->patchJson("/api/coffee-shops/{$shop->id}/orders/{$order->id}", [])->assertUnauthorized();
@@ -525,4 +527,101 @@ it('validates checkout preview payloads and rejects notes over 1000 characters',
         ],
     ])->assertUnprocessable()
         ->assertJsonValidationErrors('notes');
+});
+
+it('searches customer orders by order number, shop name, or drink name', function () {
+    $customer = actingAsUser();
+    $otherCustomer = User::factory()->create();
+    $owner = User::factory()->create();
+
+    $shopAlpha = createShop($owner, ['name' => 'Kape Distrito']);
+    $shopBeta = createShop($owner, ['name' => 'Yardstick Coffee']);
+
+    $latte = createProduct($shopAlpha, ['name' => 'Spanish Latte', 'price' => 150.00]);
+    $matcha = createProduct($shopBeta, ['name' => 'Matcha Cloud', 'price' => 170.00]);
+
+    $orderOne = createOrder($customer, $shopAlpha, [['product' => $latte, 'quantity' => 1]]);
+    $orderTwo = createOrder($customer, $shopBeta, [['product' => $matcha, 'quantity' => 1]]);
+    createOrder($otherCustomer, $shopAlpha, [['product' => $latte, 'quantity' => 1]]);
+
+    $this->getJson("/api/orders?search={$orderOne->order_number}")
+        ->assertOk()
+        ->assertJsonCount(1, 'data')
+        ->assertJsonPath('data.0.id', $orderOne->id);
+
+    $this->getJson('/api/orders?search=distrito')
+        ->assertOk()
+        ->assertJsonCount(1, 'data')
+        ->assertJsonPath('data.0.id', $orderOne->id);
+
+    $this->getJson('/api/orders?search=matcha')
+        ->assertOk()
+        ->assertJsonCount(1, 'data')
+        ->assertJsonPath('data.0.id', $orderTwo->id);
+});
+
+it('returns accurate customer order summary stats excluding cancelled orders and other users', function () {
+    $customer = actingAsUser();
+    $otherCustomer = User::factory()->create();
+    $owner = User::factory()->create();
+    $shop = createShop($owner);
+
+    $drinkA = createProduct($shop, ['name' => 'Espresso', 'price' => 120.00]);
+    $drinkB = createProduct($shop, ['name' => 'Flat White', 'price' => 150.50]);
+
+    createOrder($customer, $shop, [['product' => $drinkA, 'quantity' => 1]], ['status' => OrderStatus::Pending]);
+    createOrder($customer, $shop, [['product' => $drinkB, 'quantity' => 1]], ['status' => OrderStatus::Ready]);
+    createOrder($customer, $shop, [['product' => $drinkA, 'quantity' => 2]], ['status' => OrderStatus::Completed]);
+    createOrder($customer, $shop, [['product' => $drinkB, 'quantity' => 3]], ['status' => OrderStatus::Cancelled]);
+
+    // Other user's orders must not affect $customer's summary.
+    createOrder($otherCustomer, $shop, [['product' => $drinkB, 'quantity' => 5]], ['status' => OrderStatus::Completed]);
+
+    $this->getJson('/api/orders/summary')
+        ->assertOk()
+        ->assertJsonPath('total_count', 4)
+        ->assertJsonPath('active_count', 2)
+        ->assertJsonPath('completed_count', 1)
+        ->assertJsonPath('cancelled_count', 1)
+        ->assertJsonPath('total_spent', '510.50');
+});
+
+it('prepares reorder payload with live prices, flags unavailable items, and enforces customer ownership', function () {
+    $owner = User::factory()->create();
+    $customer = User::factory()->create();
+    $otherUser = User::factory()->create();
+    $shop = createShop($owner, ['name' => 'Kape Distrito']);
+
+    $americano = createProduct($shop, ['name' => 'Americano', 'price' => 120.00]);
+    $pastry = createProduct($shop, ['name' => 'Seasonal Pastry', 'price' => 95.00]);
+
+    $order = createOrder($customer, $shop, [
+        ['product' => $americano, 'quantity' => 2],
+        ['product' => $pastry, 'quantity' => 1],
+    ]);
+
+    $americano->update(['price' => 135.00]);
+    $pastry->delete();
+
+    actingAsUser($otherUser);
+    $this->postJson("/api/orders/{$order->id}/reorder")->assertForbidden();
+
+    actingAsUser($owner);
+    $this->postJson("/api/orders/{$order->id}/reorder")->assertForbidden();
+
+    actingAsUser($customer);
+    $this->postJson("/api/orders/{$order->id}/reorder")
+        ->assertOk()
+        ->assertJsonPath('coffee_shop_id', $shop->id)
+        ->assertJsonPath('coffee_shop_name', 'Kape Distrito')
+        ->assertJsonPath('item_count', 2)
+        ->assertJsonPath('total_amount', '270.00')
+        ->assertJsonCount(1, 'items')
+        ->assertJsonPath('items.0.product_id', $americano->id)
+        ->assertJsonPath('items.0.unit_price', '135.00')
+        ->assertJsonPath('items.0.quantity', 2)
+        ->assertJsonPath('items.0.subtotal', '270.00')
+        ->assertJsonCount(1, 'unavailable_items')
+        ->assertJsonPath('unavailable_items.0.product_name', 'Seasonal Pastry')
+        ->assertJsonPath('unavailable_items.0.quantity', 1);
 });

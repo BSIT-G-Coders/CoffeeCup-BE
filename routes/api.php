@@ -28,6 +28,9 @@ Route::apiResource('coffee-shops', CoffeeshopController::class)->middleware('aut
 Route::apiResource('products', ProductController::class)->middleware('auth:sanctum');
 
 // orders
+Route::get('/orders/summary', [OrderController::class, 'summary'])
+    ->middleware('auth:sanctum')
+    ->name('orders.summary');
 Route::post('/orders/preview', [OrderController::class, 'preview'])
     ->middleware('auth:sanctum')
     ->name('orders.preview');
@@ -37,6 +40,9 @@ Route::apiResource('orders', OrderController::class)
 Route::patch('/orders/{order}/cancel', [OrderController::class, 'cancel'])
     ->middleware('auth:sanctum')
     ->name('orders.cancel');
+Route::post('/orders/{order}/reorder', [OrderController::class, 'reorder'])
+    ->middleware('auth:sanctum')
+    ->name('orders.reorder');
 
 // coffee shop orders
 Route::apiResource('coffee-shops.orders', CoffeeShopOrderController::class)
